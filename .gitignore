@@ -1,0 +1,5 @@
+.browser-profile/
+runs/
+node_modules/
+.playwright-mcp/
+.claude/
