@@ -103,6 +103,27 @@ async function isSignedIn() {
   }`);
 }
 
+// The sign-in form defaults "Keep me signed in" to checked; clear it before submitting.
+// Found by its label text since the checkbox's id isn't stable/known.
+async function uncheckKeepSignedIn() {
+  const result = await evaluate(`() => {
+    const boxes = [...document.querySelectorAll('input[type="checkbox"]')];
+    const box = boxes.find(b => {
+      const text = [...(b.labels || [])].map(l => l.innerText).join(' ')
+        || b.getAttribute('aria-label') || b.closest('label, div')?.innerText || '';
+      return /keep me signed in/i.test(text);
+    });
+    if (!box) return 'not-found';
+    if (!box.checked) return 'already-unchecked';
+    box.click();
+    if (box.checked) (box.labels?.[0] || box).click();
+    return box.checked ? 'still-checked' : 'unchecked';
+  }`);
+  if (result === 'not-found' || result === 'still-checked') {
+    console.warn(`Warning: couldn't uncheck "Keep me signed in" (${result}); submitting anyway.`);
+  }
+}
+
 async function signIn() {
   let email = process.env.KS_EMAIL || '';
   let password = process.env.KS_PASSWORD || '';
@@ -117,6 +138,7 @@ async function signIn() {
     // Only fill the real fields; the form also contains hidden honeypot inputs (_bcn_*).
     await call('browser_type', { element: 'email field', target: '#signInName', text: email, slowly: true });
     await call('browser_type', { element: 'password field', target: '#password', text: password, slowly: true });
+    await uncheckKeepSignedIn();
     await call('browser_click', { element: 'Sign In button', target: '#continue' });
     console.log('Submitted credentials. Complete any verification code / captcha in the browser window if asked...');
   } else {
