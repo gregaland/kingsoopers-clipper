@@ -105,21 +105,40 @@ async function isSignedIn() {
 
 // The sign-in form defaults "Keep me signed in" to checked; clear it before submitting.
 // Found by its label text since the checkbox's id isn't stable/known.
+// Prefer the checkbox's own <label>/aria-label; only fall back to its immediate parent's text,
+// and skip hidden inputs (the form has _bcn_* honeypots that must never be touched).
+const FIND_KEEP_SIGNED_IN = `
+  const re = /keep me signed in/i;
+  const boxes = [...document.querySelectorAll('input[type="checkbox"]')];
+  const ownText = b => [...(b.labels || [])].map(l => l.innerText).join(' ') || b.getAttribute('aria-label') || '';
+  const visible = b => b.getClientRects().length > 0 && !(b.name || '').startsWith('_bcn');
+  const box = boxes.find(b => re.test(ownText(b)))
+    || boxes.find(b => visible(b) && re.test(b.parentElement?.innerText || ''));
+`;
+
+// Click at most once per attempt, then let the page re-render before reading the state,
+// so a framework-controlled checkbox isn't toggled twice.
 async function uncheckKeepSignedIn() {
-  const result = await evaluate(`() => {
-    const boxes = [...document.querySelectorAll('input[type="checkbox"]')];
-    const box = boxes.find(b => {
-      const text = [...(b.labels || [])].map(l => l.innerText).join(' ')
-        || b.getAttribute('aria-label') || b.closest('label, div')?.innerText || '';
-      return /keep me signed in/i.test(text);
-    });
-    if (!box) return 'not-found';
-    if (!box.checked) return 'already-unchecked';
-    box.click();
-    if (box.checked) (box.labels?.[0] || box).click();
-    return box.checked ? 'still-checked' : 'unchecked';
-  }`);
-  if (result === 'not-found' || result === 'still-checked') {
+  let result;
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      result = await evaluate(`() => {${FIND_KEEP_SIGNED_IN}
+        if (!box) return 'not-found';
+        if (!box.checked) return 'unchecked';
+        (${attempt} === 0 ? box : (box.labels?.[0] || box)).click();
+        return 'clicked';
+      }`);
+      if (result !== 'clicked') break;
+      await sleep(500);
+      result = await evaluate(`() => {${FIND_KEEP_SIGNED_IN}
+        return !box ? 'not-found' : box.checked ? 'still-checked' : 'unchecked';
+      }`);
+      if (result !== 'still-checked') break;
+    }
+  } catch (err) {
+    result = `error: ${err.message}`;
+  }
+  if (result !== 'unchecked') {
     console.warn(`Warning: couldn't uncheck "Keep me signed in" (${result}); submitting anyway.`);
   }
 }
