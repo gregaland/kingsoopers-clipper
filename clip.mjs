@@ -26,12 +26,17 @@ const FOOD_DEPARTMENTS = new Set([
   'Condiment & Sauces', 'Dairy', 'Deli', 'Frozen', 'International', 'Meat & Seafood',
   'Pasta', 'Produce', 'Snacks', 'Adult Beverage',
 ]);
+// Also clipped: medications (Health) and Tobacco. The site mis-tags some foods (e.g. cookies) as Tobacco.
+// Health is also put on skincare, lip balm and bug spray, so it only counts when none of
+// NOT_MEDICINE is present.
+const EXTRA_DEPARTMENTS = new Set(['Health', 'Tobacco']);
+const NOT_MEDICINE = new Set(['Personal Care', 'Beauty', 'Cleaning Products', 'Baby']);
 // Any of these on a coupon disqualifies it, even if it also carries a food department.
 const BLOCKED_DEPARTMENTS = new Set(['Pet Care']);
 // Safety net for mis-tagged coupons: descriptions matching this are never clipped.
 // Store-wide offers (points multipliers, order discounts) are always clipped, whatever their department.
 const STOREWIDE_OFFER = /\b\d+\s*x\s+points\b|\bpoints multiplier\b|\boff your (first )?(pickup|delivery|pickup or delivery) order\b/i;
-const NON_FOOD_WORDS = /\b(dog|cat|pet|puppy|kitten|litter|treats? for|paper towel|toilet|tissue|napkin|detergent|bleach|cleaner|dish soap|trash bag|foil|plastic wrap|diaper|wipes|shampoo|deodorant|toothpaste|razor|vitamin|supplement|medicine|battery|batteries|charcoal|gift card)\b/i;
+const NON_FOOD_WORDS = /\b(dog|cat|pet|puppy|kitten|litter|treats? for|paper towel|toilet|tissue|napkin|detergent|bleach|cleaner|dish soap|trash bag|foil|plastic wrap|diaper|wipes|shampoo|deodorant|toothpaste|razor|battery|batteries|charcoal|gift card)\b/i;
 
 const args = process.argv.slice(2);
 const DRY_RUN = args.includes('--dry-run');
@@ -57,7 +62,11 @@ await client.connect(new StdioClientTransport({
 async function call(name, args) {
   const res = await client.callTool({ name, arguments: args });
   const text = res.content.map((c) => c.text ?? '').join('\n');
-  if (res.isError) throw new Error(`${name} failed: ${text.split('\n')[0]}`);
+  if (res.isError) {
+    // Tool errors are markdown ("### Error\n<message>..."); report the message, not the header.
+    const msg = text.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('###')).slice(0, 3).join(' | ');
+    throw new Error(`${name} failed: ${msg || text}`);
+  }
   return text;
 }
 
@@ -214,7 +223,9 @@ function classify(c) {
   if (blocked) return { clip: false, reason: `department: ${blocked}` };
   // "Natural & Organic" alone is usually food (e.g. organic applesauce); with Health/Beauty/etc. it isn't.
   const organicOnly = c.departments.length > 0 && c.departments.every((d) => d === 'Natural & Organic');
-  if (!organicOnly && !c.departments.some((d) => FOOD_DEPARTMENTS.has(d))) {
+  const extra = c.departments.some((d) => EXTRA_DEPARTMENTS.has(d))
+    && !c.departments.some((d) => NOT_MEDICINE.has(d));
+  if (!organicOnly && !extra && !c.departments.some((d) => FOOD_DEPARTMENTS.has(d))) {
     return { clip: false, reason: `non-food: ${c.departments.join(', ') || 'none'}` };
   }
   const word = c.description.match(NON_FOOD_WORDS);
