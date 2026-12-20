@@ -17,7 +17,44 @@ terminal (the password is hidden) and types them into the Kroger sign-in form. L
 yourself in the browser window. If Kroger asks for a verification code or captcha, complete it in the window; the
 app waits up to 5 minutes.
 
-You can also pass credentials through the environment: `KS_EMAIL=... KS_PASSWORD=... npm run clip`.
+## Environment variables
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `KS_EMAIL` | no | Kroger account email. If set, the email prompt is skipped. |
+| `KS_PASSWORD` | no | Kroger account password. If set, the password prompt is skipped. |
+
+If either is unset, the app prompts for it in the terminal. With both set, the run is non-interactive
+(unless Kroger asks for a verification code or captcha).
+
+One-off:
+
+```bash
+KS_EMAIL=you@example.com KS_PASSWORD='your-password' npm run clip
+```
+
+### Example wrapper script
+
+To keep credentials out of your shell history, put them in a small script, one per account (for example
+`me.sh`). Don't commit it: `greg.sh` and `mom.sh` are already in `.gitignore`, so add any new script name there too.
+
+```bash
+#!/usr/bin/env bash
+# me.sh - clip coupons for one account
+set -euo pipefail
+cd "$(dirname "$0")"
+
+export KS_EMAIL='you@example.com'
+export KS_PASSWORD='your-password'
+
+npm run clip -- "$@"      # extra flags pass through, e.g. ./me.sh --delay 2500
+```
+
+```bash
+chmod +x me.sh
+./me.sh                   # clip
+./me.sh --dry-run         # preview only
+```
 
 Flags: `--manual-login`, `--delay <ms>` (base pause between clips, default 1500).
 
