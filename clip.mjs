@@ -26,11 +26,11 @@ const FOOD_DEPARTMENTS = new Set([
   'Condiment & Sauces', 'Dairy', 'Deli', 'Frozen', 'International', 'Meat & Seafood',
   'Pasta', 'Produce', 'Snacks', 'Adult Beverage',
 ]);
-// Also clipped: medications (Health) and Tobacco. The site mis-tags some foods (e.g. cookies) as Tobacco.
-// Health is also put on skincare, lip balm and bug spray, so it only counts when none of
-// NOT_MEDICINE is present.
-const EXTRA_DEPARTMENTS = new Set(['Health', 'Tobacco']);
-const NOT_MEDICINE = new Set(['Personal Care', 'Beauty', 'Cleaning Products', 'Baby']);
+// Medicine (Health) and Tobacco are never clipped, and already-clipped ones are unclipped to free up room
+// under the site's clip limit. The site mis-tags some foods (e.g. cookies) as Tobacco, so a coupon that also
+// carries a food department is left alone.
+const MEDICINE_DEPARTMENTS = new Set(['Health', 'Tobacco']);
+const MEDICINE_WORDS = /\b(medicine|medication|tablets?|caplets?|capsules?|gelcaps?|softgels?|ibuprofen|acetaminophen|naproxen|aspirin|antacid|laxative|allergy|cold (&|and) flu|cough|decongestant|pain relief|sleep aid|cigarettes?|cigars?|nicotine|vape|tobacco)\b/i;
 // Any of these on a coupon disqualifies it, even if it also carries a food department.
 const BLOCKED_DEPARTMENTS = new Set(['Pet Care']);
 // Safety net for mis-tagged coupons: descriptions matching this are never clipped.
@@ -223,19 +223,32 @@ function classify(c) {
   if (blocked) return { clip: false, reason: `department: ${blocked}` };
   // "Natural & Organic" alone is usually food (e.g. organic applesauce); with Health/Beauty/etc. it isn't.
   const organicOnly = c.departments.length > 0 && c.departments.every((d) => d === 'Natural & Organic');
-  const extra = c.departments.some((d) => EXTRA_DEPARTMENTS.has(d))
-    && !c.departments.some((d) => NOT_MEDICINE.has(d));
-  if (!organicOnly && !extra && !c.departments.some((d) => FOOD_DEPARTMENTS.has(d))) {
+  if (!organicOnly && !c.departments.some((d) => FOOD_DEPARTMENTS.has(d))) {
     return { clip: false, reason: `non-food: ${c.departments.join(', ') || 'none'}` };
   }
-  const word = c.description.match(NON_FOOD_WORDS);
+  const word = c.description.match(NON_FOOD_WORDS) || c.description.match(MEDICINE_WORDS);
   if (word) return { clip: false, reason: `keyword: "${word[0]}"` };
   return { clip: true };
 }
 
-async function clipOne(id) {
+// An already-clipped coupon is unclipped when it is medicine/tobacco: tagged Health or Tobacco with no food
+// department, or its description matches MEDICINE_WORDS.
+function shouldUnclip(c) {
+  if (!/unclip/i.test(c.button)) return false;
+  if (STOREWIDE_OFFER.test(c.description)) return false;
+  const hasFood = c.departments.some((d) => FOOD_DEPARTMENTS.has(d));
+  const dept = c.departments.find((d) => MEDICINE_DEPARTMENTS.has(d));
+  if (dept && !hasFood) return `department: ${dept}`;
+  const word = c.description.match(MEDICINE_WORDS);
+  if (word) return `keyword: "${word[0]}"`;
+  return false;
+}
+
+// Clicks the coupon's action button and waits for it to flip: Clip -> Unclip, or Unclip -> Clip.
+async function toggleOne(id, { unclip = false } = {}) {
   const target = `[data-testid="CouponActionButton-${id}"]`;
-  await call('browser_click', { element: `Clip button for coupon ${id}`, target });
+  const done = unclip ? /^clip$/i : /unclip/i;
+  await call('browser_click', { element: `${unclip ? 'Unclip' : 'Clip'} button for coupon ${id}`, target });
   for (let i = 0; i < 8; i++) {
     await sleep(500);
     const state = await evaluate(`() => {
@@ -244,15 +257,18 @@ async function clipOne(id) {
       const fb = card?.querySelector('[data-testid^="ButtonFeedback"]')?.innerText.trim() || '';
       return { button: btn ? btn.innerText.trim() : '', feedback: fb };
     }`);
-    if (/unclip/i.test(state.button)) return { ok: true };
+    if (done.test(state.button)) return { ok: true };
     if (state.feedback) return { ok: false, error: state.feedback };
   }
-  return { ok: false, error: 'button never changed to Unclip' };
+  return { ok: false, error: `button never changed to ${unclip ? 'Clip' : 'Unclip'}` };
 }
 
 // ---------- main ----------
 
 const results = [];
+const unclipped = [];
+let skipped = [];
+let runError = null;
 try {
   console.log('Opening King Soopers coupons...');
   await call('browser_navigate', { url: COUPONS_URL });
@@ -266,20 +282,34 @@ try {
   const coupons = await readCoupons();
   const plan = coupons.map((c) => ({ ...c, ...classify(c) }));
   const toClip = plan.filter((c) => c.clip);
+  skipped = plan.filter((c) => !c.clip);
+  const toUnclip = coupons.map((c) => ({ ...c, reason: shouldUnclip(c) })).filter((c) => c.reason);
 
   console.log(`\n${coupons.length} coupons found, ${toClip.length} food coupons to clip.\n`);
-  for (const c of plan.filter((p) => !p.clip)) console.log(`  skip  ${c.description}  (${c.reason})`);
+  for (const c of skipped) console.log(`  skip  ${c.description}  (${c.reason})`);
   console.log('');
+
+  // Unclip first so the freed slots count toward this run's clips.
+  if (toUnclip.length) console.log(`${toUnclip.length} clipped medicine/tobacco coupons to unclip.`);
+  for (const c of toUnclip) {
+    if (DRY_RUN) { console.log(`  would unclip  ${c.description}  (${c.reason})`); unclipped.push(c); continue; }
+    let outcome;
+    try { outcome = await toggleOne(c.id, { unclip: true }); } catch (e) { outcome = { ok: false, error: e.message }; }
+    console.log(`  ${outcome.ok ? 'unclipped' : 'UNCLIP FAILED'}  ${c.description}  (${c.reason})${outcome.ok ? '' : `  -> ${outcome.error}`}`);
+    unclipped.push({ ...c, ...outcome });
+    await sleep(jitter());
+  }
+  if (toUnclip.length) console.log('');
 
   if (DRY_RUN) {
     for (const c of toClip) console.log(`  would clip  ${c.description}  [${c.departments.join(', ')}]`);
-    results.push(...plan);
+    results.push(...toClip);
   } else {
     let n = 0;
     for (const c of toClip) {
       n++;
       let outcome;
-      try { outcome = await clipOne(c.id); } catch (e) { outcome = { ok: false, error: e.message }; }
+      try { outcome = await toggleOne(c.id); } catch (e) { outcome = { ok: false, error: e.message }; }
       console.log(`  [${n}/${toClip.length}] ${outcome.ok ? 'clipped' : 'FAILED '}  ${c.description}${outcome.ok ? '' : `  -> ${outcome.error}`}`);
       results.push({ ...c, ...outcome });
       if (!outcome.ok && /limit|maximum/i.test(outcome.error)) { console.log('Clip limit reached; stopping.'); break; }
@@ -289,12 +319,26 @@ try {
     console.log(`\nDone: ${ok} clipped, ${results.length - ok} failed.`);
   }
 } catch (e) {
+  runError = e.stack || e.message;
   console.error(`\nError: ${e.message}`);
   process.exitCode = 1;
 } finally {
   fs.mkdirSync(RUNS_DIR, { recursive: true });
   const logFile = path.join(RUNS_DIR, `${new Date().toISOString().replace(/[:.]/g, '-')}${DRY_RUN ? '-dry' : ''}.json`);
-  fs.writeFileSync(logFile, JSON.stringify(results, null, 2));
+  const log = {
+    dryRun: DRY_RUN,
+    error: runError,
+    summary: {
+      clipped: results.filter((r) => r.ok).length,
+      failed: results.filter((r) => r.ok === false).length,
+      skipped: skipped.length,
+      unclipped: unclipped.filter((r) => DRY_RUN || r.ok).length,
+    },
+    results,
+    unclipped,
+    skipped,
+  };
+  fs.writeFileSync(logFile, JSON.stringify(log, null, 2));
   console.log(`Run log: ${logFile}`);
   await call('browser_close', {}).catch(() => {});
   await client.close();
